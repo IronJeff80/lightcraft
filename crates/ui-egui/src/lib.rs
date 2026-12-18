@@ -58,6 +58,7 @@ pub mod sync;
 pub mod tasks;
 pub mod theme;
 mod thumb;
+mod title_bar;
 pub mod widgets;
 pub mod window_place;
 
@@ -167,7 +168,7 @@ pub struct LightcraftApp {
     pub perf: Perf,
     /// macOS: the host draws the traffic lights over our top bar.
     pub integrated_titlebar: bool,
-    /// The `movable` flag last given to the window (macOS, `craft_window::title_bar::sync_movable`).
+    /// The `movable` flag last given to the window (macOS, `crate::title_bar::sync_movable`).
     pub window_movable: Option<bool>,
     /// The host installed a native menu bar (no in-window menus then).
     pub native_menu: bool,
@@ -723,6 +724,9 @@ pub struct Caches {
     completions: Option<(u64, std::sync::Arc<panels::keywording::Offers>)>,
     counts: Option<(u64, LibraryCounts)>,
     date_groups: Option<(u64, std::sync::Arc<Vec<lightcraft_catalog::DateGroup>>)>,
+    timeline: Option<panels::filterbar::timeline::Timeline>,
+    /// The visible timeline needs another pass to finish its count.
+    timeline_pending: bool,
     filter_values: Option<(u64, std::sync::Arc<FilterValues>)>,
     /// The albums' counts as the sidebar shows them, with the tally that follows edits.
     album_counts: Option<AlbumCounts>,
