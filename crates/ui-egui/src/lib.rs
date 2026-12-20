@@ -391,8 +391,9 @@ pub struct LightcraftApp {
     pub(crate) size_hold: region::SizeHold,
     /// The size of a slider drag's whole-frame drafts (full size where they keep up, issue #330).
     pub(crate) drag_scale: region::DragScale,
-    /// (photo, look, window frame size) a window was refused for: it reads more than one render holds.
-    pub(crate) window_refused: Option<(lightcraft_catalog::PhotoId, u64, usize)>,
+    /// The last loupe view and frame edge whose window read exceeded the render limit. Main keeps
+    /// its fallback size for this photo until its visible windows are admitted.
+    pub(crate) window_refused: Option<(panels::detail::WindowScope, usize)>,
     pub(crate) region_tiles: std::collections::HashMap<(bool, u64), region::RegionView>,
     /// The window render each pane of Compare / Reference asked for last (left, right), as
     /// [`Self::region_view`] is for the loupe.
@@ -779,6 +780,11 @@ pub struct Caches {
     pub faces_pending: u64,
     pub faces_save_error: Option<String>,
     pub faces_next_pump: f64,
+    /// What the pump said about the order of the unnamed faces: how many were finished, whether one is being worked out,
+    /// and how many of the catalog's revisions were the scan adding faces.
+    pub faces_orders_done: u64,
+    pub faces_ordering: bool,
+    pub faces_scan_revisions: u64,
     /// When to ask the focus-point reader again (`focus_scan::pump`).
     pub focus_next_pump: f64,
     /// When the user last dragged, typed or scrolled, and when they last moved the pointer (egui time).
@@ -791,9 +797,8 @@ pub struct Caches {
     pub face_hints: Option<(u64, u64, u64, std::sync::Arc<panels::faces::Hints>)>,
     /// The open person page: (name, catalog revision, faces indexed, when it was asked for, the page).
     pub person_page: Option<(String, u64, u64, f64, std::sync::Arc<panels::person::PersonPage>)>,
-    /// The unnamed faces: (catalog revision, what the view shows ([`Caches::people_scope`]), faces indexed, when it was
-    /// asked for, the list).
-    pub unnamed: Option<(u64, String, u64, f64, std::sync::Arc<panels::unnamed::Unnamed>)>,
+    /// The unnamed faces of what the view shows, with what there was to know when they were asked for.
+    pub unnamed: Option<(panels::unnamed::Asked, std::sync::Arc<panels::unnamed::Unnamed>)>,
     /// The most photos the face scan has had left at once since it last finished (the progress bar's whole).
     pub faces_peak: u64,
     person_names: Option<(u64, std::sync::Arc<Vec<String>>)>,
