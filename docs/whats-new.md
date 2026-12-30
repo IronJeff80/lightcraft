@@ -399,6 +399,17 @@
   shadows, the right one those for highlights. **J** and a click on the histogram itself still switch both together
   (issue #6890).
 
+### LightCraft knows how much memory a Windows computer has
+- On Windows, LightCraft now reads the computer's memory, as it does on macOS and Linux, and the memory limit of the
+  job object it runs in (a container, a CI runner, a launcher or sandbox) when that is less (issue #3652).
+- The automatic size in Settings ▸ Performance ▸ Memory for caches is now a quarter of that memory, at most 1.5 GB. It
+  used to be 1.5 GB on every Windows computer; one with less than 6 GB now gets a smaller cache. Choose a size there to
+  set one yourself.
+- **Photo Merge** plans for that memory instead of assuming 8 GB. A panorama can be larger on a computer with more, and
+  smaller on one with less. A merge that can't fit is refused with a message.
+- An export enlarged past the photo's own size is refused when it needs more memory than that. The 32-bit version doesn't
+  refuse one when that memory, after any job object's limit, is 4 GB or more.
+
 ### Merges use the memory they can get under a memory limit (Linux)
 - In a container, or with another memory limit set, photos read more than once stayed in the file cache and were counted
   as used memory, so a photo merge could be made smaller or refused although it would have fit. The system can take that
@@ -472,6 +483,8 @@
 - When an import from the Photo Server is dropped, the copies it had made are cleaned up. If another program put its own
   file in a copy's place while the copy was being read, that file was removed. Each copy is now looked at once more
   right before it is removed, and a file that is no longer the copy stays (issue #7208).
+- The copies are now read in the background. With many large raws the window stopped responding until all of them were
+  read and removed (issue #7209).
 
 ### Resetting Lens Blur puts the bokeh shape back
 - `develop.resetSection` for Lens Blur reset the sliders but kept the bokeh shape, such as Ring. The shape goes back to
@@ -549,6 +562,17 @@
 - With Auto Sync on, choosing the **Original** crop aspect on an uncropped 6048 × 4024 photo no longer resets the crops
   of the other selected photos, and the photo itself no longer counts as cropped. A few other sizes had the same
   rounding, such as 7728 × 5152 with 3 × 2 (issue #7398).
+
+### A photo with very many named faces no longer hangs the app
+- A sidecar that names tens of thousands of faces on one photo no longer blocks LightCraft each time the photo's
+  people are read, for a search, a rule or the People view: 40,000 names took about half a minute, now a few
+  milliseconds. Grouping a very large selection into one stack is quicker too (#2566).
+
+### LUT profiles look the same in every colour space
+- With an imported `.cube` profile, a photo exported to Display P3 or Adobe RGB came out with other colours than its
+  sRGB export, most of all in greens and yellows, and a photo on a wide-gamut display could look different from its
+  export. The profile now gives the same colours everywhere, highlights of an HDR photo included. sRGB exports are
+  unchanged (issue #7331).
 
 ## 0.24.0 (2026-12-24)
 
