@@ -10548,3 +10548,644 @@ fn convert_to_dng_replaces_source_facts_without_reusing_old_sensor_proxies() {
         assert_eq!(std::fs::read(&raw).unwrap(), input);
     }
 }
+
+/// Issue #7337: the review reads each file's lock and the label an import of it would give, and its filter leaves out the
+/// rest. The files are locked, unlocked and labelled between two reviews, which a kept probe must not hide.
+#[test]
+fn an_import_review_filters_by_type_label_and_lock() {
+    let src = temp_dir("review-filter");
+    let label = |name: &str| {
+        format!(
+            "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description \
+             xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Label=\"{name}\"/></rdf:RDF></x:xmpmeta>"
+        )
+    };
+    let lock = |name: &str, on: bool| {
+        let mut p = std::fs::metadata(src.join(name)).unwrap().permissions();
+        p.set_readonly(on);
+        std::fs::set_permissions(src.join(name), p).unwrap();
+    };
+    write_png(&src.join("plain.png"), 1);
+    write_png(&src.join("locked.png"), 2);
+    write_png_with_metadata(&src.join("embedded.png"), 3, None, Some(&label("Red")));
+    write_png_with_metadata(&src.join("both.png"), 4, None, Some(&label("Red")));
+    std::fs::write(src.join("both.xmp"), label("To Do")).unwrap();
+    lock("locked.png", true);
+    let mut s = Session::new().with_fs();
+    s.execute("label.setNames", &json!({"names": {"blue": "To Do"}})).unwrap();
+    let review = |s: &mut Session, paths: Value, filter: Value| -> Vec<String> {
+        let r = s.execute("library.importPreview", &json!({"paths": paths, "filter": filter})).unwrap();
+        let names: Vec<String> = r["candidates"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(r["scanned"], 4, "{r}");
+        assert_eq!(r["filteredOut"], json!(4 - names.len()), "{r}");
+        names
+    };
+    // the folder, and its files picked one by one
+    let picked = ["plain.png", "locked.png", "embedded.png", "both.png"].map(|n| src.join(n).to_string_lossy().into_owned());
+    for paths in [json!([src.to_string_lossy()]), json!(picked)] {
+        assert_eq!(review(&mut s, paths.clone(), json!({"locked": true})), ["locked.png"]);
+        assert_eq!(review(&mut s, paths.clone(), json!({"labels": ["red"]})), ["embedded.png"]);
+        assert_eq!(review(&mut s, paths.clone(), json!({"labels": ["blue"]})), ["both.png"], "the sidecar's label wins, by its own name");
+        assert_eq!(review(&mut s, paths.clone(), json!({"labels": ["red", "blue"], "locked": true})), [""; 0]);
+        assert_eq!(review(&mut s, paths, json!({"types": ["NEF"]})), [""; 0]);
+    }
+    lock("locked.png", false);
+    lock("plain.png", true);
+    std::fs::write(src.join("plain.xmp"), label("Red")).unwrap();
+    let folder = json!([src.to_string_lossy()]);
+    assert_eq!(review(&mut s, folder.clone(), json!({"locked": true})), ["plain.png"]);
+    assert_eq!(review(&mut s, folder.clone(), json!({"labels": ["red"]})), ["embedded.png", "plain.png"]);
+    assert!(s.execute("library.importPreview", &json!({"paths": folder, "filter": {"lock": true}})).is_err());
+    // the label in the file itself changed after the review read it, and the file kept its size
+    let embedded = src.join("embedded.png");
+    let was = std::fs::metadata(&embedded).unwrap();
+    let date = |at| std::fs::File::options().write(true).open(&embedded).unwrap().set_modified(at).unwrap();
+    write_png_with_metadata(&embedded, 3, None, Some(&label("Tan")));
+    s.execute("label.setNames", &json!({"names": {"blue": "To Do", "yellow": "Tan"}})).unwrap();
+    date(was.modified().unwrap() + std::time::Duration::from_secs(60));
+    assert_eq!(std::fs::metadata(&embedded).unwrap().len(), was.len());
+    assert_eq!(review(&mut s, folder.clone(), json!({"labels": ["yellow"]})), ["embedded.png"]);
+    assert_eq!(review(&mut s, folder.clone(), json!({"labels": ["red"]})), ["plain.png"]);
+    // and in a file dated before 1970, whose date can't tell
+    let old = std::time::UNIX_EPOCH - std::time::Duration::from_secs(86_400);
+    date(old);
+    assert_eq!(review(&mut s, folder.clone(), json!({"labels": ["yellow"]})), ["embedded.png"]);
+    write_png_with_metadata(&embedded, 3, None, Some(&label("Red")));
+    date(old);
+    assert_eq!(review(&mut s, folder.clone(), json!({"labels": ["red"]})), ["embedded.png", "plain.png"]);
+    // the label shown is the one the import gives
+    let all = s.execute("library.importPreview", &json!({"paths": folder})).unwrap();
+    assert!(all.get("filteredOut").is_none(), "{all}");
+    s.execute("library.import", &json!({"paths": folder})).unwrap();
+    for c in all["candidates"].as_array().unwrap() {
+        let p = s.catalog.photos().find(|p| p.file_name == c["name"].as_str().unwrap()).unwrap();
+        assert_eq!(c.get("label").cloned().unwrap_or(Value::Null), json!(p.label), "{c}");
+    }
+    // a deleted photo is restored with the label it has in the library, not the file's
+    let id = s.catalog.photos().find(|p| p.file_name == "embedded.png").unwrap().id;
+    s.execute("photo.label", &json!({"ids": [id.0], "label": "green"})).unwrap();
+    s.execute("photo.delete", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(review(&mut s, folder.clone(), json!({"labels": ["green"]})), ["embedded.png"]);
+    assert_eq!(review(&mut s, folder.clone(), json!({"labels": ["red"]})), ["plain.png"]);
+    // and, like the photos the library shows, doesn't count as locked
+    lock("embedded.png", true);
+    assert_eq!(review(&mut s, folder.clone(), json!({"locked": true})), [""; 0]);
+    // unless it is imported as new: then it goes by its own marks
+    let listed = |s: &mut Session, paths: &Value, filter: Value, on_deleted: &str| -> Vec<String> {
+        let r = s.execute("library.importPreview", &json!({"paths": paths, "filter": filter, "onDeleted": on_deleted})).unwrap();
+        r["candidates"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_owned()).collect()
+    };
+    assert_eq!(listed(&mut s, &folder, json!({"locked": true}), "fresh"), ["embedded.png"]);
+    assert_eq!(listed(&mut s, &folder, json!({"labels": ["green"]}), "fresh"), [""; 0]);
+    assert_eq!(listed(&mut s, &folder, json!({"labels": ["red"]}), "fresh"), ["embedded.png", "plain.png"]);
+    assert!(s.execute("library.importPreview", &json!({"paths": folder, "onDeleted": "new"})).is_err());
+    lock("embedded.png", false);
+    lock("plain.png", false);
+    let _ = std::fs::remove_dir_all(src);
+}
+
+/// Issue #7337: a file the library has under another path (a copied photo) is filtered by that photo's marks, by its own
+/// when the deleted photo is imported as new; a browsed file, by its record's label.
+#[test]
+fn an_import_review_filters_a_library_file_by_its_photos_marks() {
+    let card = temp_dir("review-filter-card");
+    let lib = temp_dir("review-filter-lib");
+    let label = |name: &str| {
+        format!(
+            "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description \
+             xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Label=\"{name}\"/></rdf:RDF></x:xmpmeta>"
+        )
+    };
+    let listed = |s: &mut Session, paths: &Value, filter: Value, on_deleted: &str| -> Vec<String> {
+        let r = s.execute("library.importPreview", &json!({"paths": paths, "filter": filter, "onDeleted": on_deleted})).unwrap();
+        r["candidates"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_owned()).collect()
+    };
+    // a photo copied into the library is found by its content: the card's file goes by that photo's marks
+    let file = card.join("card.png");
+    write_png_with_metadata(&file, 5, None, Some(&label("Red")));
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [file], "mode": "copy"})).unwrap();
+    let id = r["imported"][0].as_u64().unwrap();
+    s.execute("photo.label", &json!({"ids": [id], "label": "green"})).unwrap();
+    let unlocked = std::fs::metadata(&file).unwrap().permissions();
+    let mut locked = unlocked.clone();
+    locked.set_readonly(true);
+    std::fs::set_permissions(&file, locked).unwrap();
+    let paths = json!([file]);
+    for deleted in [false, true] {
+        if deleted {
+            s.execute("photo.delete", &json!({"ids": [id]})).unwrap();
+        }
+        assert_eq!(listed(&mut s, &paths, json!({"labels": ["green"], "locked": false}), "restore"), ["card.png"], "deleted: {deleted}");
+        assert_eq!(listed(&mut s, &paths, json!({"labels": ["red"]}), "restore"), [""; 0], "deleted: {deleted}");
+        assert_eq!(listed(&mut s, &paths, json!({"locked": true}), "restore"), [""; 0], "deleted: {deleted}");
+    }
+    assert_eq!(listed(&mut s, &paths, json!({"labels": ["red"], "locked": true}), "fresh"), ["card.png"]);
+    assert_eq!(listed(&mut s, &paths, json!({"labels": ["green"]}), "fresh"), [""; 0]);
+    std::fs::set_permissions(&file, unlocked).unwrap();
+
+    // a browsed file changed since keeps its record's label when imported, and is filtered by it
+    let browsed = card.join("browsed.png");
+    write_png(&browsed, 6);
+    let r = s.execute("library.import", &json!({"paths": [browsed], "local": true})).unwrap();
+    s.execute("photo.label", &json!({"ids": [r["imported"][0]], "label": "purple"})).unwrap();
+    write_png_with_metadata(&browsed, 7, None, Some(&label("Red")));
+    assert_eq!(listed(&mut s, &json!([browsed]), json!({"labels": ["purple"]}), "restore"), ["browsed.png"]);
+    for dir in [card, lib] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A one-photo Lightroom catalog naming `dir/Photos/<file>`, that Lightroom never developed: the import gives it the import defaults.
+fn one_photo_catalog(dir: &Path, file: &str) -> std::path::PathBuf {
+    catalog_of_one_file(dir, file, false)
+}
+
+/// [`one_photo_catalog`], with an untouched virtual copy of the photo too (`copy`).
+fn catalog_of_one_file(dir: &Path, file: &str, copy: bool) -> std::path::PathBuf {
+    catalog_with_packet(dir, file, copy, None)
+}
+
+fn catalog_with_packet(dir: &Path, file: &str, copy: bool, packet: Option<(usize, String)>) -> std::path::PathBuf {
+    use crate::lightroom_catalog::tests::{native_catalog_rows, photo_tables};
+    use crate::lightroom_sqlite::Value as V;
+    let root = format!("{}/", dir.to_string_lossy());
+    let mut tables: Vec<(&str, &str, Vec<Vec<V>>)> = photo_tables((root.as_str(), "")).into_iter().map(|(n, c, r)| (n, c, vec![r])).collect();
+    tables[2].2[0][2] = V::Text(file.into());
+    let untouched = |image| vec![V::Null, V::Integer(image), V::Text("s = { Exposure2012 = 0 }".into()), V::Integer(-1)];
+    let mut settings = vec![untouched(1)];
+    if copy {
+        let images = &mut tables[3];
+        images.1 = "id_local INTEGER PRIMARY KEY, id_global, rootFile, fileFormat, fileWidth, fileHeight, rating, pick, masterImage, copyName";
+        images.2[0].extend([V::Null, V::Null]);
+        let mut row = images.2[0].clone();
+        row[1] = V::Text("fixture-copy".into());
+        row[8] = V::Integer(1);
+        row[9] = V::Text("Copy".into());
+        images.2.push(row);
+        settings.push(untouched(2));
+    }
+    if let Some((image, packet)) = packet {
+        settings[image - 1][2] = V::Text(String::new());
+        settings[image - 1][3] = V::Integer(1);
+        // Keep the full generated packet in the fixture's single SQLite leaf page.
+        let mut bytes = (packet.len() as u32).to_be_bytes().to_vec();
+        bytes.extend(miniz_oxide::deflate::compress_to_vec_zlib(packet.as_bytes(), 9));
+        tables.push((
+            "Adobe_AdditionalMetadata",
+            "id_local INTEGER PRIMARY KEY, image, xmp",
+            vec![vec![V::Null, V::Integer(image as i64), V::Blob(bytes)]],
+        ));
+    }
+    tables.push(("Adobe_imageDevelopSettings", "id_local INTEGER PRIMARY KEY, image, text, hasDevelopAdjustmentsEx", settings));
+    let path = dir.join("source.lrcat");
+    std::fs::write(&path, native_catalog_rows(&tables, None)).unwrap();
+    path
+}
+
+/// A catalog photo whose bytes the library already has, at another path, gets a record of its own: the default preset
+/// converts it, and it is measured as a file import measures it.
+#[test]
+fn a_catalog_import_measures_a_content_duplicate() {
+    let dir = temp_dir("negative-catalog-duplicate");
+    for folder in ["Other", "Photos"] {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    write_scan_png(&dir.join("Other/first.png"), 40, 200, 140);
+    std::fs::copy(dir.join("Other/first.png"), dir.join("Photos/one.png")).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [dir.join("Other").to_string_lossy()]})).unwrap();
+    s.presets.push(converting_preset("user.2.convert", json!({})));
+    s.import_defaults.other_preset = Some("user.2.convert".into());
+
+    let report = s.execute("library.importLightroom", &json!({"path": one_photo_catalog(&dir, "one.png").to_string_lossy()})).unwrap();
+    assert!(report.get("notMeasured").is_none(), "{report}");
+    let p = photo_named(&s, "one.png");
+    let imported = p.develop.negative.measured.expect("measured by the import");
+    s.execute("library.select", &json!({"ids": [p.id.0]})).unwrap();
+    s.execute("develop.negative", &json!({"measure": true})).unwrap();
+    assert_eq!(s.develop_of(p.id).unwrap().negative.measured, Some(imported), "as Measure Again has it");
+}
+
+/// The master's sidecar states its measurement, so only the import look of its untouched virtual copy needs the scan:
+/// the copy is measured, or listed with the scan's reason. Both as a new file and as a content duplicate.
+#[test]
+fn a_catalog_copy_is_measured_when_its_master_states_a_measurement() {
+    use lightcraft_develop::{DevelopSettings, NegativeMeasurement};
+    let stated = NegativeMeasurement { base: [0.9, 0.6, 0.4], black: [0.8, 0.5, 0.3], white: [0.1, 0.05, 0.02], balance: [1.0, 1.1, 0.9] };
+    let mut from_sidecar = DevelopSettings::default();
+    from_sidecar.negative.enabled = true;
+    from_sidecar.negative.measured = Some(stated);
+    let xmp =
+        lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata::default(), &[("settings", serde_json::to_string(&from_sidecar).unwrap().as_str())]);
+    for (duplicate, flat) in [(true, false), (false, false), (true, true), (false, true)] {
+        let case = format!("duplicate {duplicate}, flat {flat}");
+        let dir = temp_dir(&format!("negative-catalog-copy-{duplicate}-{flat}"));
+        for folder in ["Other", "Photos"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        let file = dir.join("Photos/one.png");
+        if flat {
+            write_flat_png(&file);
+        } else {
+            write_scan_png(&file, 40, 200, 140);
+        }
+        let mut s = Session::new().with_fs();
+        if duplicate {
+            std::fs::copy(&file, dir.join("Other/first.png")).unwrap();
+            s.execute("library.import", &json!({"paths": [dir.join("Other").to_string_lossy()]})).unwrap();
+        }
+        std::fs::write(dir.join("Photos/one.xmp"), &xmp).unwrap();
+        s.presets.push(converting_preset("user.2.convert", json!({})));
+        s.import_defaults.other_preset = Some("user.2.convert".into());
+
+        let catalog = catalog_of_one_file(&dir, "one.png", true);
+        let report = s.execute("library.importLightroom", &json!({"path": catalog.to_string_lossy()})).unwrap();
+        let find = |copy: bool| {
+            let found = s.catalog.photos().find(|p| p.file_name == "one.png" && p.copy_of.is_some() == copy);
+            found.unwrap_or_else(|| panic!("{case}: {report}")).clone()
+        };
+        let (master, copy) = (find(false), find(true));
+        assert_eq!(master.develop.negative.measured, Some(stated), "{case}: the sidecar's");
+        assert!(copy.develop.negative.enabled, "{case}");
+        let imported = copy.develop.negative.measured;
+        s.execute("library.select", &json!({"ids": [copy.id.0]})).unwrap();
+        let again = s.execute("develop.negative", &json!({"measure": true}));
+        if flat {
+            assert!(imported.is_none(), "{case}");
+            let listed = report["notMeasured"].as_array().unwrap_or_else(|| panic!("{case}: {report}"));
+            assert_eq!(listed.len(), 1, "{case}: {report}");
+            assert_eq!(listed[0]["id"], copy.id.0, "{case}: {report}");
+            let why = listed[0]["reason"].as_str().unwrap_or_default();
+            let refused = again.expect_err("a flat frame").to_string();
+            assert!(!why.is_empty() && refused.contains(why), "{case}: the scan's own reason: {why} / {refused}");
+        } else {
+            assert!(report.get("notMeasured").is_none(), "{case}: {report}");
+            assert!(imported.is_some(), "{case}: measured by the import");
+            again.unwrap();
+            assert_eq!(s.develop_of(copy.id).unwrap().negative.measured, imported, "{case}: as Measure Again has it");
+        }
+    }
+}
+
+/// A failed settings scan and a failed import-look scan can fail for different reasons. An untouched copy uses the look.
+#[test]
+fn a_catalog_copy_reports_its_own_scan_failure() {
+    let mut settings = lightcraft_develop::DevelopSettings::default();
+    settings.negative.enabled = true;
+    settings.crop.geometry.rect.x1 = 0.001;
+    let settings = serde_json::to_string(&settings).unwrap();
+    let xmp = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata::default(), &[("settings", &settings)]);
+    for duplicate in [false, true] {
+        let dir = temp_dir(&format!("negative-catalog-copy-reason-{duplicate}"));
+        std::fs::create_dir_all(dir.join("Photos")).unwrap();
+        let file = dir.join("Photos/one.png");
+        write_flat_png(&file);
+        let mut s = Session::new().with_fs();
+        if duplicate {
+            let other = dir.join("first.png");
+            std::fs::copy(&file, &other).unwrap();
+            s.execute("library.import", &json!({"paths": [other.to_string_lossy()]})).unwrap();
+        }
+        std::fs::write(file.with_extension("xmp"), &xmp).unwrap();
+        s.presets.push(converting_preset("user.2.convert", json!({})));
+        s.import_defaults.other_preset = Some("user.2.convert".into());
+
+        let catalog = catalog_of_one_file(&dir, "one.png", true);
+        let report = s.execute("library.importLightroom", &json!({"path": catalog.to_string_lossy()})).unwrap();
+        let listed = report["notMeasured"].as_array().unwrap();
+        assert_eq!(listed.len(), 2, "{report}");
+        for (row, expected) in [("1", "crop is too small"), ("2", "no tonal range")] {
+            let id = &report["mapping"][row];
+            let entry = listed.iter().find(|entry| &entry["id"] == id).unwrap_or_else(|| panic!("{report}"));
+            let reason = entry["reason"].as_str().unwrap();
+            assert!(reason.contains(expected), "duplicate {duplicate}, row {row}: {report}");
+        }
+    }
+}
+
+/// A file that becomes a content duplicate only after it was prepared (another path's photo with its bytes arrives
+/// before the commit) keeps the measurement of the scan read for it.
+#[test]
+fn a_late_content_duplicate_keeps_its_measurement() {
+    let dir = temp_dir("negative-catalog-late-duplicate");
+    for folder in ["Other", "Photos"] {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    write_scan_png(&dir.join("Photos/one.png"), 40, 200, 140);
+    std::fs::copy(dir.join("Photos/one.png"), dir.join("Other/first.png")).unwrap();
+    let mut s = Session::new().with_fs();
+    s.presets.push(converting_preset("user.2.convert", json!({})));
+    s.import_defaults.other_preset = Some("user.2.convert".into());
+
+    let mut job = crate::lightroom_job::LightroomJob::new(&mut s, one_photo_catalog(&dir, "one.png"), false).unwrap();
+    let prepared = job.prepare(&std::sync::atomic::AtomicBool::new(false)).unwrap();
+    s.execute("library.import", &json!({"paths": [dir.join("Other").to_string_lossy()]})).unwrap();
+    let report = crate::lightroom_job::commit_prepared(&mut s, prepared).unwrap().report;
+    assert!(report.get("notMeasured").is_none(), "{report}");
+    assert_eq!(s.catalog.photos().count(), 2, "{report}");
+    let p = photo_named(&s, "one.png");
+    let imported = p.develop.negative.measured.expect("measured by the import");
+    s.execute("library.select", &json!({"ids": [p.id.0]})).unwrap();
+    s.execute("develop.negative", &json!({"measure": true})).unwrap();
+    assert_eq!(s.develop_of(p.id).unwrap().negative.measured, Some(imported), "as Measure Again has it");
+}
+
+/// Every photo a catalog import leaves converted without a measurement is listed: a flat frame, with the scan's reason,
+/// and a missing original.
+#[test]
+fn a_catalog_import_reports_the_scans_it_did_not_measure() {
+    for flat in [true, false] {
+        let dir = temp_dir(&format!("negative-catalog-unmeasured-{flat}"));
+        std::fs::create_dir_all(dir.join("Photos")).unwrap();
+        if flat {
+            write_flat_png(&dir.join("Photos/one.png"));
+        }
+        let mut s = Session::new().with_fs();
+        s.presets.push(converting_preset("user.2.convert", json!({})));
+        s.import_defaults.other_preset = Some("user.2.convert".into());
+        // (a missing original has only the catalog's word for what it is: a raw)
+        s.import_defaults.raw_preset = Some("user.2.convert".into());
+
+        let report = s.execute("library.importLightroom", &json!({"path": one_photo_catalog(&dir, "one.png").to_string_lossy()})).unwrap();
+        let p = photo_named(&s, "one.png");
+        assert!(p.develop.negative.enabled && p.develop.negative.measured.is_none(), "converted, not measured");
+        let listed = report["notMeasured"].as_array().expect("listed");
+        assert_eq!(listed.len(), 1, "{report}");
+        assert_eq!(listed[0]["id"], p.id.0, "{report}");
+    }
+}
+
+/// A PNG scan whose left and right parts differ: a tonal range everywhere, or (`flat_right`) none in the right half.
+fn write_sided_png(path: &Path, flat_right: bool) {
+    let (w, h) = (200, 140);
+    let data: Vec<[u8; 4]> = (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            match flat_right && x >= w / 2 {
+                true => [120, 90, 60, 255],
+                false => [(x * x * 220 / (w * w)) as u8 + 20, (y * 200 / h) as u8 + 30, ((x + y) * 180 / (w + h)) as u8, 255],
+            }
+        })
+        .collect();
+    let img = lightcraft_raster::Rgba8 { width: w, height: h, data };
+    let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// The crop of the left part of a scan, as preset settings.
+fn left_crop() -> serde_json::Value {
+    json!({"geometry": {"rect": {"x0": 0.0, "y0": 0.0, "x1": 0.4, "y1": 1.0}, "angle": 0.0}})
+}
+
+/// The generated packet replaces the file settings and supplies a crop which is applied after measurement.
+#[test]
+fn a_catalog_packet_keeps_or_gets_its_scan_measurement() {
+    use lightcraft_develop::{DevelopSettings, NegativeMeasurement};
+    let stated = NegativeMeasurement { base: [0.9, 0.6, 0.4], black: [0.8, 0.5, 0.3], white: [0.1, 0.05, 0.02], balance: [1.0, 1.1, 0.9] };
+    for duplicate in [false, true] {
+        for (preset, measured) in [(true, None), (false, None), (true, Some(stated))] {
+            let dir = temp_dir(&format!("negative-catalog-packet-{duplicate}-{preset}-{}", measured.is_some()));
+            std::fs::create_dir_all(dir.join("Photos")).unwrap();
+            let file = dir.join("Photos/one.png");
+            write_sided_png(&file, true);
+            let mut s = Session::new().with_fs();
+            if duplicate {
+                let first = dir.join("first.png");
+                std::fs::copy(&file, &first).unwrap();
+                s.execute("library.import", &json!({"paths": [first]})).unwrap();
+            }
+            if preset {
+                s.presets.push(converting_preset("user.2.convert", json!({"crop": null})));
+                s.import_defaults.other_preset = Some("user.2.convert".into());
+            }
+            let mut d = DevelopSettings::default();
+            d.negative.enabled = true;
+            d.negative.measure_border = 0.2;
+            d.negative.measured = measured;
+            d.crop.geometry.rect.x0 = 0.6; // the flat part of the scan would not measure
+            let packet = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata::default(), &[("settings", &serde_json::to_string(&d).unwrap())]);
+            let catalog = catalog_with_packet(&dir, "one.png", false, Some((1, packet)));
+            let report = s.execute("library.importLightroom", &json!({"path": catalog})).unwrap();
+            assert!(report.get("notMeasured").is_none(), "{duplicate}, {preset}: {report}");
+            let p = photo_named(&s, "one.png");
+            assert_eq!(p.develop.crop, d.crop);
+            let expected = measured.unwrap_or_else(|| {
+                let src = s.source_now(p.id, crate::cmd::SCAN).unwrap();
+                d.crop = Default::default();
+                crate::cmd::measure_read(&src, &d, "test").map_err(|e| e.why).unwrap()
+            });
+            assert_eq!(p.develop.negative.measured, Some(expected));
+        }
+    }
+}
+
+#[test]
+fn a_catalog_only_copy_conversion_keeps_the_files_auto_white_balance() {
+    let dir = temp_dir("negative-catalog-only-copy-auto");
+    std::fs::create_dir_all(dir.join("Photos")).unwrap();
+    write_scan_png(&dir.join("Photos/one.png"), 29, 200, 140);
+    let mut s = Session::new().with_fs();
+    s.presets.push(converting_preset(
+        "user.2.auto",
+        json!({"negative": null, "crop": null, "wb": {"mode": "auto", "temp": 3000.0, "tint": 40.0, "scale": "kelvin"}}),
+    ));
+    s.import_defaults.other_preset = Some("user.2.auto".into());
+    let mut copy_settings = lightcraft_develop::DevelopSettings::default();
+    copy_settings.negative.enabled = true;
+    let packet =
+        lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata::default(), &[("settings", &serde_json::to_string(&copy_settings).unwrap())]);
+    let catalog = catalog_with_packet(&dir, "one.png", true, Some((2, packet)));
+    let report = s.execute("library.importLightroom", &json!({"path": catalog})).unwrap();
+    assert!(report.get("notMeasured").is_none(), "{report}");
+    let master = s.catalog.photos().find(|p| p.copy_of.is_none()).unwrap().clone();
+    let copy = s.catalog.photos().find(|p| p.copy_of == Some(master.id)).unwrap();
+    assert!(!master.develop.negative.enabled);
+    assert!(copy.develop.negative.measured.is_some());
+    let thumb = s.source_now(master.id, crate::media::SourceLevel::Thumb).unwrap();
+    let mut expected = (*master.develop).clone();
+    crate::work_out_auto_wb(&thumb, &s.source_info(master.id), &mut expected);
+    assert_eq!(master.develop.wb, expected.wb);
+    assert_eq!(master.import_defaults().wb, expected.wb);
+}
+
+/// The same normalized crop under a half turn reads the extra column at the rounded left endpoint.
+#[test]
+fn a_centered_catalog_copy_measures_its_rounded_crop() {
+    use lightcraft_develop::{DevelopSettings, Process, ProcessVersion};
+    for (duplicate, file_turn, catalog_turn) in
+        [(false, true, false), (true, true, false), (false, false, true), (true, false, true), (false, true, true), (true, true, true)]
+    {
+        let dir = temp_dir(&format!("negative-centered-catalog-copy-{duplicate}-{file_turn}-{catalog_turn}"));
+        std::fs::create_dir_all(dir.join("Photos")).unwrap();
+        let file = dir.join("Photos/one.png");
+        let (width, height) = (202, 100);
+        let data = (0..width * height).map(|i| if i % width == 50 { [220, 180, 150, 255] } else { [80, 60, 40, 255] }).collect();
+        let img = lightcraft_raster::Rgba8 { width, height, data };
+        let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        std::fs::write(&file, bytes).unwrap();
+        let mut s = Session::new().with_fs();
+        if duplicate {
+            let first = dir.join("first.png");
+            std::fs::copy(&file, &first).unwrap();
+            s.execute("library.import", &json!({"paths": [first]})).unwrap();
+        }
+        let mut master = DevelopSettings { orientation: lightcraft_geom::Orientation::Rotate180, ..Default::default() };
+        if file_turn {
+            let packet =
+                lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata::default(), &[("settings", &serde_json::to_string(&master).unwrap())]);
+            std::fs::write(file.with_extension("xmp"), packet).unwrap();
+        }
+        if catalog_turn {
+            // The same turned scan can already have been requested under the latest file process.
+            master.process = Process::V52.version();
+        }
+        let packet = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata::default(), &[("settings", &serde_json::to_string(&master).unwrap())]);
+        s.presets.push(converting_preset(
+            "user.2.convert",
+            json!({
+                "negative": {"enabled": true, "measure_border": 0.0},
+                "crop": {"geometry": {"rect": {"x0": 0.25, "y0": 0.0, "x1": 0.75, "y1": 1.0}}},
+                "wb": {"mode": "auto", "temp": 3000.0, "tint": 40.0, "scale": "kelvin"},
+            }),
+        ));
+        s.import_defaults.other_preset = Some("user.2.convert".into());
+        let catalog = catalog_with_packet(&dir, "one.png", true, catalog_turn.then_some((1, packet)));
+        let report = s.execute("library.importLightroom", &json!({"path": catalog, "updateExisting": file_turn && catalog_turn})).unwrap();
+        let case = format!("duplicate {duplicate}, file turn {file_turn}, catalog turn {catalog_turn}");
+        assert!(report.get("notMeasured").is_none(), "{case}: {report}");
+        let copy = s.catalog.photos().find(|p| p.copy_of.is_some()).unwrap().clone();
+        assert_eq!(copy.develop.process, if catalog_turn { Process::V52.version() } else { ProcessVersion::LATEST }, "{case}");
+        assert!(copy.import_defaults().negative.measured.is_none());
+        let measured = copy.develop.negative.measured.expect("the rounded crop has tonal range");
+        let thumb = s.source_now(copy.id, crate::media::SourceLevel::Thumb).unwrap();
+        let mut expected = (*copy.develop).clone();
+        crate::work_out_auto_wb(&thumb, &s.source_info(copy.id), &mut expected);
+        assert_eq!(copy.develop.wb, expected.wb, "{duplicate}, {file_turn}, {catalog_turn}: Auto is measured on the copy's positive");
+        s.execute("library.select", &json!({"ids": [copy.id.0]})).unwrap();
+        s.execute("develop.negative", &json!({"measure": true})).unwrap();
+        assert_eq!(s.develop_of(copy.id).unwrap().negative.measured, Some(measured));
+    }
+}
+
+/// The master's sidecar turns it half round; its untouched virtual copy takes the default preset's look, cropping the
+/// left side, under that turn. The copy is measured on the part it frames, or listed with that part's reason, whether or
+/// not the master converts the same part. A measurement the preset states is no scan's and stays, also one the preset
+/// was given after the files were prepared.
+#[test]
+fn a_catalog_copy_is_measured_under_its_masters_orientation() {
+    use lightcraft_develop::{DevelopSettings, NegativeMeasurement};
+    let stated = NegativeMeasurement { base: [0.9, 0.6, 0.4], black: [0.8, 0.5, 0.3], white: [0.1, 0.05, 0.02], balance: [1.0, 1.1, 0.9] };
+    // (`states`: the preset states a measurement, from the start or only after the files were prepared)
+    for (duplicate, master_converts, flat, states) in [
+        (false, false, false, None),
+        (true, false, false, None),
+        (false, true, false, None),
+        (true, true, false, None),
+        (false, false, true, None),
+        (true, false, true, None),
+        (false, false, false, Some("at the start")),
+        (false, false, false, Some("later")),
+        (true, false, false, Some("later")),
+    ] {
+        let case = format!("duplicate {duplicate}, master converts {master_converts}, flat {flat}, preset states {states:?}");
+        let preset_timing = states.unwrap_or("unstated").replace(' ', "-");
+        let dir = temp_dir(&format!("negative-catalog-turned-{duplicate}-{master_converts}-{flat}-{preset_timing}"));
+        for folder in ["Other", "Photos"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        let file = dir.join("Photos/one.png");
+        write_sided_png(&file, flat);
+        let mut s = Session::new().with_fs();
+        if duplicate {
+            std::fs::copy(&file, dir.join("Other/first.png")).unwrap();
+            s.execute("library.import", &json!({"paths": [dir.join("Other").to_string_lossy()]})).unwrap();
+        }
+        let mut turned = DevelopSettings { orientation: lightcraft_geom::Orientation::Rotate180, ..Default::default() };
+        if master_converts {
+            turned.negative.enabled = true;
+            turned.negative.measure_border = 0.2;
+            turned.crop = serde_json::from_value(left_crop()).unwrap();
+        }
+        let xmp =
+            lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata::default(), &[("settings", serde_json::to_string(&turned).unwrap().as_str())]);
+        std::fs::write(dir.join("Photos/one.xmp"), xmp).unwrap();
+        let stating = json!({"crop": left_crop(), "negative": {"enabled": true, "measure_border": 0.2, "measured": stated}});
+        let extra = if states == Some("at the start") { stating.clone() } else { json!({"crop": left_crop()}) };
+        s.presets.push(converting_preset("user.2.convert", extra));
+        s.import_defaults.other_preset = Some("user.2.convert".into());
+
+        let catalog = catalog_of_one_file(&dir, "one.png", true);
+        let mut job = crate::lightroom_job::LightroomJob::new(&mut s, catalog, false).unwrap();
+        let prepared = job.prepare(&std::sync::atomic::AtomicBool::new(false)).unwrap();
+        if states == Some("later") {
+            s.presets.retain(|p| p.id != "user.2.convert");
+            s.presets.push(converting_preset("user.2.convert", stating));
+        }
+        let report = crate::lightroom_job::commit_prepared(&mut s, prepared).unwrap().report;
+        let find = |copy: bool| {
+            let found = s.catalog.photos().find(|p| p.file_name == "one.png" && p.copy_of.is_some() == copy);
+            found.unwrap_or_else(|| panic!("{case}: {report}")).clone()
+        };
+        let (master, copy) = (find(false), find(true));
+        assert_eq!(copy.develop.orientation, master.develop.orientation, "{case}");
+        assert_eq!(master.develop.negative.enabled, master_converts, "{case}");
+        let imported = copy.develop.negative.measured;
+        if states.is_some() {
+            assert_eq!(imported, Some(stated), "{case}");
+            assert!(report.get("notMeasured").is_none(), "{case}: {report}");
+            continue;
+        }
+        // (the look keeps the measurement of the part it frames itself)
+        let look = copy.import_look.as_ref().unwrap().negative.measured;
+        assert!(look.is_some(), "{case}");
+        let mut again = |id: PhotoId| {
+            s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+            s.execute("develop.negative", &json!({"measure": true})).map(|_| s.develop_of(id).unwrap().negative.measured)
+        };
+        if flat {
+            assert!(imported.is_none(), "{case}: {imported:?}");
+            let listed = report["notMeasured"].as_array().unwrap_or_else(|| panic!("{case}: {report}"));
+            assert_eq!(listed.len(), 1, "{case}: {report}");
+            assert_eq!(listed[0]["id"], copy.id.0, "{case}: {report}");
+            let why = listed[0]["reason"].as_str().unwrap_or_default();
+            let refused = again(copy.id).expect_err("a flat part").to_string();
+            assert!(!why.is_empty() && refused.contains(why), "{case}: the scan's own reason: {why} / {refused}");
+        } else {
+            assert!(report.get("notMeasured").is_none(), "{case}: {report}");
+            assert_ne!(imported, look, "{case}: another part of the scan");
+            assert_eq!(again(copy.id).unwrap(), imported, "{case}: as Measure Again has it");
+        }
+        if master_converts {
+            let measured = master.develop.negative.measured;
+            assert_eq!(again(master.id).unwrap(), measured, "{case}: the master's own");
+        } else {
+            assert_eq!(master.develop.negative.measured, None, "{case}");
+        }
+    }
+}
+
+/// A stored import look does not say whether its measurement was scanned or stated: Update Existing keeps the one a
+/// preset stated, also once that preset is gone.
+#[test]
+fn a_catalog_update_keeps_a_stated_measurement_of_a_deleted_preset() {
+    let stated =
+        lightcraft_develop::NegativeMeasurement { base: [0.9, 0.6, 0.4], black: [0.8, 0.5, 0.3], white: [0.1, 0.05, 0.02], balance: [1.0, 1.1, 0.9] };
+    let dir = temp_dir("negative-catalog-turned-update");
+    std::fs::create_dir_all(dir.join("Photos")).unwrap();
+    write_sided_png(&dir.join("Photos/one.png"), false);
+    let mut s = Session::new().with_fs();
+    let negative = json!({"enabled": true, "measure_border": 0.2, "measured": stated});
+    s.presets.push(converting_preset("user.2.convert", json!({"crop": left_crop(), "negative": negative})));
+    s.import_defaults.other_preset = Some("user.2.convert".into());
+    s.execute("library.import", &json!({"paths": [dir.join("Photos").to_string_lossy()]})).unwrap();
+    let id = photo_named(&s, "one.png").id;
+    s.execute("photo.rotateRight", &json!({"ids": [id.0]})).unwrap();
+    s.execute("photo.rotateRight", &json!({"ids": [id.0]})).unwrap();
+    s.presets.retain(|p| p.id != "user.2.convert");
+
+    let path = one_photo_catalog(&dir, "one.png").to_string_lossy().into_owned();
+    let report = s.execute("library.importLightroom", &json!({"path": path, "updateExisting": true})).unwrap();
+    assert_eq!(photo_named(&s, "one.png").develop.negative.measured, Some(stated), "{report}");
+}
